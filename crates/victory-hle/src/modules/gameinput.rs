@@ -1,4 +1,4 @@
-//! `gameinput.dll`: input devices from the host. Gamepads come from XInput
+﻿//! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3); while none is connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
@@ -532,6 +532,8 @@ struct Slot {
     connected: bool,
     sequence: u64,
     history: VecDeque<Ref>,
+    /// The last pad this slot carried, for the KeyHint panel.
+    pad: PadState,
 }
 
 struct State {
@@ -649,12 +651,25 @@ impl Hub {
                     *pad = merged(*pad, synth);
                 }
         }
+        // The stand-in pad as this poll leaves it, for the KeyHint panel:
+        // the title's own reading comes last, so a key it still holds is
+        // still lit here.
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse);
+        if !captured
+            && let Some(shown) = self.state().first_shown_pad(self.one_pad)
+        {
+            victory_gpu::overlay::feed::publish_pad(
+                shown.buttons,
+                shown.left_x,
+                shown.left_y,
+                shown.right_x,
+                shown.right_y,
+            );
+        }
         self.deliver(events);
     }
-
     /// Runs callbacks, never under our lock: they call back into us. One
     /// unregistered since the event was taken does not run, and
     /// `UnregisterCallback` waits for one that runs.
@@ -691,6 +706,15 @@ impl Hub {
 }
 
 impl State {
+    /// The pad the title reads first — the one pad, or the first host pad
+    /// that is there — as the last poll left it.
+    fn first_shown_pad(&self, one_pad: bool) -> Option<PadState> {
+        if one_pad {
+            return Some(self.slots[FALLBACK].pad);
+        }
+        self.slots[..PADS].iter().find(|s| s.connected).map(|s| s.pad)
+    }
+
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
@@ -731,6 +755,9 @@ impl State {
         let slot = &mut self.slots[index];
         let was = slot.connected;
         slot.connected = value.is_some();
+        if let Some(Value::Pad(pad)) = value {
+            slot.pad = pad;
+        }
         if let Some(value) = value
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
@@ -1058,7 +1085,7 @@ fn forget(this: This, token: u64) {
 extern "system" fn stop_callback(this: This, token: u64) {
     forget(this, token);
 }
-/// Stops the callback, then waits up to `timeout` µs for a call of it that
+/// Stops the callback, then waits up to `timeout` Вµs for a call of it that
 /// is running; false on time-out, or from inside that callback (it cannot
 /// wait for itself), as documented. Either way it is never called again.
 extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {

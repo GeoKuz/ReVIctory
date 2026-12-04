@@ -389,7 +389,7 @@ pub(super) struct Panel {
     failed: bool,
     /// The last frame's meshes, at that scale and for that size.
     primitives: Vec<ClippedPrimitive>,
-    drawn_for: (f32, (u32, u32), bool, bool, bool),
+    drawn_for: (f32, (u32, u32), bool, bool, bool, crate::overlay::feed::Controls),
     menu: MenuState,
     actions: Vec<Action>,
     /// The startup card's state, while it is shown (`None` once gone).
@@ -427,6 +427,7 @@ impl Panel {
         let shown = overlay::menu_open()
             || overlay::picker::is_open()
             || overlay::hud_shown()
+            || overlay::keyhint_shown()
             || self.startup.is_some()
             || rec_mark().is_some();
         if !shown {
@@ -456,7 +457,7 @@ impl Panel {
             painter: None,
             failed: false,
             primitives: Vec::new(),
-            drawn_for: (0.0, (0, 0), false, false, false),
+            drawn_for: (0.0, (0, 0), false, false, false, crate::overlay::feed::Controls::Foot),
             menu: MenuState::default(),
             actions: Vec::new(),
             startup: overlay::startup_card().then(|| StartupState::new(now)),
@@ -481,7 +482,12 @@ impl Panel {
         if line {
             self.line_frames = 0;
         }
-        if !overlay::hud_shown() && !overlay::menu_open() && self.startup.is_none() && rec_mark().is_none() {
+        if !overlay::hud_shown()
+            && !overlay::menu_open()
+            && !overlay::keyhint_shown()
+            && self.startup.is_none()
+            && rec_mark().is_none()
+        {
             self.frames = 0;
             return;
         }
@@ -716,6 +722,11 @@ impl Panel {
             if hud {
                 ui::hud(ctx, stats);
             }
+            // The keys of what the player is doing: for looking, not for
+            // clicking, so it goes while the menu has the input.
+            if !interactive && crate::overlay::keyhint_shown() {
+                crate::overlay::keyhint::draw(ctx, crate::overlay::feed::controls(), crate::overlay::feed::pad());
+            }
             if let Some(text) = mark {
                 ui::rec_mark(ctx, text);
             }
@@ -801,7 +812,7 @@ impl Panel {
             }
         }
         let pixels_per_point = overlay::pixels_per_point(height, crate::live::OVERLAY_SCALE.get());
-        let drawn_for = (pixels_per_point, (width, height), menu, picker, startup);
+        let drawn_for = (pixels_per_point, (width, height), menu, picker, startup, crate::overlay::feed::controls());
         // The startup card's bar moves: egui runs for it 15 times a second.
         let animate = self
             .startup
