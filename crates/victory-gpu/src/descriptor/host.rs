@@ -659,6 +659,131 @@ fn make_neutral(stand: Stand, opaque: bool) -> Option<ID3D12Resource> {
     }
 }
 
+/// The title's CPU occlusion image (`CS_InitDepthPyramidWithCpuOcclusion3x3`
+/// reads it: 128x72 R32_FLOAT, linear depths about 1 to 2,300): a view of
+/// it that would be null while its texture waits reads 0, an occluder
+/// nearer than anything, and the GPU's occlusion culling then drops most of
+/// the scene for that frame (trees, buildings, vehicles gone for a blink).
+/// With `VICTORY_OCCLUSION_FAR` (on; the menu) it gets a texture of a depth
+/// farther than anything instead: no CPU occluders for that frame. From
+/// VIda (Zelbrad/VIda 471c423, its flash watch runs of 2026-11-30); there
+/// the stand-in is one texel, here it has the image's size, so that a read
+/// by texel index finds the far depth at every texel as a sampled read does.
+const OCCLUSION_SIZE: (u64, u32) = (128, 72);
+const OCCLUSION_FAR_DEPTH: f32 = 1.0e6;
+
+/// Views of the occlusion image that would have been null, since the start:
+/// given the far stand-in, left null.
+static OCCLUSION_NULLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn note_occlusion_null(far: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = OCCLUSION_NULLS[usize::from(!far)].fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            far = OCCLUSION_NULLS[0].load(Relaxed),
+            null = OCCLUSION_NULLS[1].load(Relaxed),
+            "views of the CPU occlusion image made while its texture was not there: given a far depth, left null (VICTORY_OCCLUSION_FAR)"
+        );
+    }
+}
+
+/// Whether `view` (of host DXGI `format`, view `dimension`) is of the
+/// occlusion image: 2D, R32_FLOAT, 128x72.
+fn is_occlusion_image(view: &View, format: u32, dimension: u32) -> bool {
+    const TEXTURE2D: u32 = 4;
+    if dimension != TEXTURE2D || DXGI_FORMAT(format as i32) != DXGI_FORMAT_R32_FLOAT {
+        return false;
+    }
+    let size = match view {
+        View::Placed(false, resource, _) if resource[0] != 1 => crate::resource::placed_size(resource),
+        View::Shader(resource, _) if *resource != 0 => crate::resource::texture_size(*resource as crate::object::This),
+        _ => None,
+    };
+    size == Some(OCCLUSION_SIZE)
+}
+
+static FAR_OCCLUSION: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+
+/// The R32_FLOAT texture of [`OCCLUSION_FAR_DEPTH`], of [`OCCLUSION_SIZE`];
+/// made at its first use.
+fn far_occlusion() -> Option<&'static ID3D12Resource> {
+    FAR_OCCLUSION.get_or_init(make_far_occlusion).as_ref()
+}
+
+fn make_far_occlusion() -> Option<ID3D12Resource> {
+    let host = host()?;
+    let device = &host.device;
+    let (width, height) = (OCCLUSION_SIZE.0 as u32, OCCLUSION_SIZE.1);
+    // (A row of 128 texels is 512 bytes, a multiple of the 256 a row's
+    // pitch has to be.)
+    let pitch = 4 * width;
+    let (from, data) = host.upload_buffer(u64::from(pitch) * u64::from(height))?;
+    // SAFETY: the buffer's mapping, of `pitch * height` bytes; plain creation
+    // and recording, waited for before it returns (as `make_neutral`).
+    unsafe {
+        for texel in 0..(width * height) as usize {
+            std::ptr::copy_nonoverlapping(OCCLUSION_FAR_DEPTH.to_le_bytes().as_ptr(), data.add(4 * texel), 4);
+        }
+        let mut made: Option<ID3D12Resource> = None;
+        device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(width),
+                    Height: height,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+            .ok()?;
+        let made = made?;
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })
+            .ok()?;
+        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).ok()?;
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&made),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&from),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R32_FLOAT,
+                        Width: width,
+                        Height: height,
+                        Depth: 1,
+                        RowPitch: pitch,
+                    },
+                },
+            },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+        list.Close().ok()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).ok()?)]);
+        queue.Signal(&fence, 1).ok()?;
+        // (Without an event: this waits.)
+        fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
+        Some(made)
+    }
+}
+
 /// Whether a slot written with a view of a texture that is on the card
 /// already, whole and as title memory has it, shows it at once
 /// (`VICTORY_SHOW_KNOWN`, on; `0`: when the texture pass gets to it, as
@@ -1220,6 +1345,24 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
         NULL_KINDS[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if why == 3 {
             null_other(view, dimension);
+        }
+        // The CPU occlusion image: far, not 0 ([`OCCLUSION_SIZE`]).
+        if why == 4 && is_occlusion_image(view, crate::resource::pc_format(format), dimension) {
+            let far = if crate::live::OCCLUSION_FAR.get() { far_occlusion().zip(host()) } else { None };
+            note_occlusion_null(far.is_some());
+            if let Some((texture, host)) = far {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                };
+                // SAFETY: a slot of our heap, a live texture.
+                unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+                return Some(texture.clone());
+            }
         }
         null_for(view, at);
         return None;
@@ -5150,10 +5293,7 @@ impl HostHeap {
                     // overwriting `views.heap` from slot 0.
                     pending.flush();
                     let made = std::mem::take(&mut views.made);
-                    let templates = std::mem::take(&mut views.templates);
-                    views.seen.clear();
-                    views.area_used = 0;
-                    crate::host::later(move || drop((made, templates)));
+                    crate::host::later(move || drop(made));
                     at = 0;
                 }
                 let twin = twinned(&view);
@@ -6811,12 +6951,56 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
             let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
             Some((data as u64, len))
         }
-        View::Placed(_, resource, desc) if resource[0] == 1 => Some((
-            u64::from(desc[10]) | u64::from(desc[11]) << 32,
-            u64::from(resource[4]) | u64::from(resource[5]) << 32,
-        )),
+        View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            Some((
+                u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                if width == 0 { placed_width(view) } else { width },
+            ))
+        }
         _ => None,
     }
+}
+
+/// The bytes of a buffer the title placed whose resource description has no
+/// width (0), by its view: up to the end of the elements the view shows; 0
+/// where the view shows none either. From VIda (Zelbrad/VIda 471c423), which
+/// has it from MTrv0's VIctory-AMD-UM (base 07b7bc1, `VICTORY_PLACED_BY_VIEW`).
+///
+/// The title's culling programs for props and trees (`CS_Prop_BatchCull`,
+/// `CS_Tree_BatchCull`, `CS_Tree_BatchCull_ImposterOnly`) store the records
+/// of what they let through into such a view (their Uav at root 1, dword
+/// 16; four dwords a record), and count them into two others that do have a
+/// width. Made null, the records were lost and the counts were not: what
+/// came after drew by right counts over records nobody had written, and
+/// props, plants and trees were there or not by where the camera pointed.
+/// `VICTORY_PLACED_BY_VIEW=0`: such a view is null, as before.
+fn placed_width(view: &View) -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    let View::Placed(unordered, resource, desc) = view else {
+        return 0;
+    };
+    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let width = buffer_range(view)
+        .filter(|&(start, bytes)| bytes != 0 && start >= base)
+        .map_or(0, |(start, bytes)| start - base + bytes);
+    use std::sync::atomic::Ordering::Relaxed;
+    let seen = SEEN[usize::from(width != 0)].fetch_add(1, Relaxed) + 1;
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_BY_VIEW").is_none_or(|v| v != "0"));
+    if seen.is_power_of_two() {
+        tracing::info!(
+            unordered,
+            address = format_args!("{base:#x}"),
+            width,
+            on,
+            without_elements = SEEN[0].load(Relaxed),
+            with_elements = SEEN[1].load(Relaxed),
+            "placed buffer views whose description has no width (VICTORY_PLACED_BY_VIEW; with elements: made by the view's range): resource {resource:?}, view {:?}",
+            &desc[..10]
+        );
+    }
+    if on { width } else { 0 }
 }
 
 /// Whether a buffer view is brought up to date in the host copy its slot
@@ -6999,7 +7183,7 @@ fn own_twin(twin: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
 /// no raw view. An AMD descriptor of a raw buffer is its address (48 bits),
 /// its bytes and flags; only one that says just that is changed, and only
 /// where what the handle points at is the descriptor. False: not moved.
-pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) -> bool {
+pub fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) -> bool {
     // (Off dwords too, as the typed view it stands for begins there: a view
     // of 16 bit values at an odd one.)
     if by >= bytes {
@@ -7696,7 +7880,12 @@ fn buffer_uav_on(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+fn fits(
+    texture: &ID3D12Resource,
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+    castable_r9g9b9e5: bool,
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -7731,6 +7920,11 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
         return !typeless;
+    }
+    // Relaxed format casting: R32_UINT / R32_TYPELESS UAV texture viewed
+    // directly as R9G9B9E5_SHAREDEXP SRV (preserve the cast view format).
+    if !unordered && castable_r9g9b9e5 && view == 67 && (own == 42 || own == 39) {
+        return true;
     }
     // A view of a target whose format the host refuses, in the title's
     // format: in the stand-in the host copy has.
@@ -8033,8 +8227,11 @@ fn make_twinned(
         .flatten(),
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
-            if let Some(copy) = crate::resource::host_copy(resource) {
+            let direct_source = crate::resource::direct_alias_of(resource);
+            let view_resource = direct_source.unwrap_or(resource);
+            if let Some(copy) = crate::resource::host_copy(view_resource) {
                 let texture = &copy.texture;
+                let cast_r9g9b9e5 = direct_source.is_some();
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
                 // pad, then first level, levels, plane): each distinct one
@@ -8060,7 +8257,58 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                if cast_r9g9b9e5 {
+                    match &mut desc {
+                        Some(d) => {
+                            if d.Format.0 == 0 {
+                                d.Format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+                            }
+                        }
+                        None => {
+                            // SAFETY: a live resource.
+                            let own = unsafe { texture.GetDesc() };
+                            let mut whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                                Shader4ComponentMapping: 5768,
+                                ..Default::default()
+                            };
+                            if own.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                                whole.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                                whole.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture3D: D3D12_TEX3D_SRV {
+                                        MostDetailedMip: 0,
+                                        MipLevels: u32::MAX,
+                                        ResourceMinLODClamp: 0.0,
+                                    },
+                                };
+                            } else if own.DepthOrArraySize > 1 {
+                                whole.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                                whole.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                                        MostDetailedMip: 0,
+                                        MipLevels: u32::MAX,
+                                        FirstArraySlice: 0,
+                                        ArraySize: u32::from(own.DepthOrArraySize),
+                                        PlaneSlice: 0,
+                                        ResourceMinLODClamp: 0.0,
+                                    },
+                                };
+                            } else {
+                                whole.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                                whole.Anonymous = D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture2D: D3D12_TEX2D_SRV {
+                                        MostDetailedMip: 0,
+                                        MipLevels: u32::MAX,
+                                        PlaneSlice: 0,
+                                        ResourceMinLODClamp: 0.0,
+                                    },
+                                };
+                            }
+                            desc = Some(whole);
+                        }
+                    }
+                }
+                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, cast_r9g9b9e5) {
                     return None;
                 }
                 // Cube array views: the translator reads them as cube arrays
@@ -8192,7 +8440,7 @@ fn make_twinned(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, false) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
@@ -8269,6 +8517,9 @@ fn make_twinned(
             let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+            // A description without a width whose view has elements: the
+            // view's own range is the buffer ([`placed_width`]).
+            let len = if len == 0 { placed_width(view) } else { len };
             // An empty title buffer: nothing to view, and no host copy to
             // look for (#70: such views were in flight at device removals).
             if len == 0 {
