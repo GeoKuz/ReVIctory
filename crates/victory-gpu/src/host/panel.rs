@@ -427,7 +427,7 @@ impl Panel {
         let shown = overlay::menu_open()
             || overlay::picker::is_open()
             || overlay::hud_shown()
-            || overlay::keyhint_shown()
+            || (overlay::keyhint_shown() && crate::overlay::feed::in_world())
             || self.startup.is_some()
             || rec_mark().is_some();
         if !shown {
@@ -484,7 +484,7 @@ impl Panel {
         }
         if !overlay::hud_shown()
             && !overlay::menu_open()
-            && !overlay::keyhint_shown()
+            && !(overlay::keyhint_shown() && crate::overlay::feed::in_world())
             && self.startup.is_none()
             && rec_mark().is_none()
         {
@@ -724,7 +724,7 @@ impl Panel {
             }
             // The keys of what the player is doing: for looking, not for
             // clicking, so it goes while the menu has the input.
-            if !interactive && crate::overlay::keyhint_shown() {
+            if !interactive && crate::overlay::keyhint_shown() && crate::overlay::feed::in_world() {
                 crate::overlay::keyhint::draw(ctx, crate::overlay::feed::controls(), crate::overlay::feed::pad());
             }
             if let Some(text) = mark {

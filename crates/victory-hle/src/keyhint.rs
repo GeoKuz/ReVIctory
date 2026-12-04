@@ -58,6 +58,15 @@ pub(crate) fn start(base: usize) {
 
 fn update(base: usize) {
     let now = millis();
+    // No ped, no world yet: the profile picker, a loading screen, the end of
+    // a session. The panel is of no use there, and it stays down.
+    static IN_WORLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let ped = peek(base + PLAYER_PED, 8).unwrap_or(0);
+    let in_world = ped != 0;
+    if IN_WORLD.swap(in_world, Relaxed) != in_world {
+        feed::publish_in_world(in_world);
+        tracing::info!(in_world, "keyhint: the world");
+    }
     let controls = read(base);
     if LAST.swap(controls as u8, Relaxed) != controls as u8 {
         feed::publish_controls(controls);

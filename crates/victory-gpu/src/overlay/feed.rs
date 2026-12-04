@@ -652,25 +652,43 @@ pub enum Controls {
 }
 
 static CONTROLS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The title has a player in its world (not the profile picker, not a
+/// loading screen): the only time the KeyHint panel is of any use.
+static IN_WORLD: AtomicBool = AtomicBool::new(false);
 
 /// Publishes what the player is doing, for the KeyHint panel.
 pub fn publish_controls(controls: Controls) {
     CONTROLS.store(controls as u8, Relaxed);
 }
 
-/// Publishes what the stand-in pad reads right now — the buttons and the
-/// two sticks the keyboard and the mouse stand in for — so the KeyHint panel
-/// can light the key that is pressed (`victory_hle::modules::gameinput`,
-/// once a poll while `VICTORY_KBM_GTA=1`).
-pub fn publish_pad(buttons: u32, left_x: f32, left_y: f32, right_x: f32, right_y: f32) {
+/// Publishes whether the title has a player in its world yet: the panel
+/// waits for it (`victory_hle::keyhint`).
+pub fn publish_in_world(in_world: bool) {
+    IN_WORLD.store(in_world, Relaxed);
+}
+
+/// Whether the title has a player in its world yet.
+#[inline]
+pub(crate) fn in_world() -> bool {
+    IN_WORLD.load(Relaxed)
+}
+
+/// Publishes what the stand-in pad reads right now — the buttons, the two
+/// triggers and the two sticks the keyboard and the mouse stand in for — so
+/// the KeyHint panel can light the key that is pressed
+/// (`victory_hle::modules::gameinput`, once a poll while
+/// `VICTORY_KBM_GTA=1`).
+pub fn publish_pad(buttons: u32, left_trigger: f32, right_trigger: f32, left_x: f32, left_y: f32, right_x: f32, right_y: f32) {
     // A reading already there is replaced whole: one writer (the poll
     // thread), the painter only reads.
-    let next = Pad { buttons, left_x, left_y, right_x, right_y };
+    let next = Pad { buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y };
     let bits = next.buttons as u64
         | (quantise(next.left_x) as u64) << 32
         | (quantise(next.left_y) as u64) << 34
         | (quantise(next.right_x) as u64) << 36
-        | (quantise(next.right_y) as u64) << 38;
+        | (quantise(next.right_y) as u64) << 38
+        | (u64::from(next.left_trigger > 0.5)) << 40
+        | (u64::from(next.right_trigger > 0.5)) << 41;
     static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let nonce = NONCE.fetch_add(1, Relaxed);
     PAD_BITS.store(bits, Relaxed);
@@ -681,6 +699,8 @@ pub fn publish_pad(buttons: u32, left_x: f32, left_y: f32, right_x: f32, right_y
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Pad {
     pub(crate) buttons: u32,
+    pub(crate) left_trigger: f32,
+    pub(crate) right_trigger: f32,
     pub(crate) left_x: f32,
     pub(crate) left_y: f32,
     pub(crate) right_x: f32,
@@ -704,8 +724,11 @@ pub(crate) fn pad() -> Option<Pad> {
         2 => -1.0,
         _ => 0.0,
     };
+    let pull = |shift: u32| f32::from((bits >> shift) & 0x1 == 1);
     Some(Pad {
         buttons: bits as u32,
+        left_trigger: pull(40),
+        right_trigger: pull(41),
         left_x: tick(axis(32)),
         left_y: tick(axis(34)),
         right_x: tick(axis(36)),

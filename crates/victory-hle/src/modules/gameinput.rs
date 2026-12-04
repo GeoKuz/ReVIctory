@@ -85,22 +85,20 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
 /// mouse look (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback;
 /// triggers come from LMB (RT) and RMB (LT). `Host::keys()` reports specific
 /// left/right modifiers (`0xA0..=0xA5`) rather than generic `0x10..=0x12`.
-const GTA_BUTTONS: [(u8, u32); 26] = [
+const GTA_BUTTONS: [(u8, u32); 24] = [
     (0x1B, MENU),           // Esc (also unlocks mouse look)
     (b'P', MENU),           // Pause / Map
     (b'V', VIEW),           // Change camera perspective
-    (0xA0, A),              // Left Shift: Sprint
-    (0xA1, A),              // Right Shift: Sprint
+    (0xA0, LEFT_STICK),     // Left Shift: Sprint / Horn (L3)
+    (0xA1, LEFT_STICK),     // Right Shift: Sprint / Horn (L3)
     (0x0D, A),              // Enter: Confirm (menus)
-    (0x20, X),              // Space: Jump / Climb / Vault
+    (0x20, A),              // Space: Jump / Climb / Vault / Handbrake
     (b'X', X),              // X fallback
     (b'R', B),              // Reload / Melee
     (0x08, B),              // Backspace: Back / Cancel (menus)
     (b'F', Y),              // Enter / Exit vehicle
     (0x09, LEFT_SHOULDER),  // Tab: Weapon wheel (LB)
     (b'Q', RIGHT_SHOULDER), // Q: Take cover / Handbrake (RB)
-    (0xA2, LEFT_STICK),     // Left Ctrl: Crouch / Stealth / Horn (L3)
-    (0xA3, LEFT_STICK),     // Right Ctrl: Crouch / Stealth / Horn (L3)
     (b'C', RIGHT_STICK),    // C: Look behind / Special (R3)
     (0x14, RIGHT_STICK),    // Caps Lock: Special (R3)
     (b'H', RIGHT_STICK),    // H fallback (R3)
@@ -662,6 +660,8 @@ impl Hub {
         {
             victory_gpu::overlay::feed::publish_pad(
                 shown.buttons,
+                shown.left_trigger,
+                shown.right_trigger,
                 shown.left_x,
                 shown.left_y,
                 shown.right_x,
@@ -2192,13 +2192,14 @@ mod tests {
     fn gta_kbm_maps_pc_style_keys_and_smooths_mouse_look() {
         let keys = vec![
             key(b'W'),
-            key(0xA0), // Left Shift -> A (Sprint)
-            key(0x20), // Space -> X (Jump)
+            key(0xA0), // Left Shift -> L3 (Sprint / Horn)
+            key(0x20), // Space -> A (Jump / Handbrake)
+            key(b'X'), // X -> X (Punch / Reload)
             key(b'R'), // R -> B (Reload)
             key(b'F'), // F -> Y (Enter/Exit vehicle)
             key(0x09), // Tab -> LB (Weapon wheel)
             key(b'Q'), // Q -> RB (Cover)
-            key(0xA2), // Left Ctrl -> L3 (Crouch)
+            key(0xA2), // Left Ctrl has no gamepad button
             key(b'C'), // C -> R3 (Look behind), not RT
             key(b'E'), // E -> D-pad Right (Interact)
             key(b'Z'), // Z -> D-pad Down (Minimap), not LT
