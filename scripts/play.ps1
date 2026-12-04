@@ -94,7 +94,7 @@
 # -Memory       now the default (play-20261128-014526: 94 % of the budget down to 90 %), kept so
 #               old command lines work; VICTORY_POOL_BLOCK_MB=64 and VICTORY_POOL_EVACUATE=0 undo it.
 #               Sparse blocks whose textures a slot holds are also moved into fuller blocks from 80 %
-#               of the budget (VICTORY_POOL_REPACK, on). Before: blocks of 32 MiB instead of 64 (a
+#               of the budget. Before: blocks of 32 MiB instead of 64 (a
 #               texture that lives long holds half as much; the model in pool.rs gives 6 % less of the
 #               card for the same textures) and, from 80 % of the budget up to the policy's line,
 #               blocks under half full emptied of the textures nothing holds and nothing used for 5 s
@@ -316,7 +316,7 @@ if ($Nvidia) {
     $settings.VICTORY_RELAY_COPY = '0'
     $settings.VICTORY_TITLE_CBV_ALIGN = 'all'; $settings.VICTORY_TITLE_RING_PAGES = '96'
     $settings.VICTORY_CARD_BUFFERS_MIN_KB = '64'
-    $settings.VICTORY_CARD_BUFFERS_MB = '1536'; $settings.VICTORY_CARD_WINDOWS_MB = '0'
+    $settings.VICTORY_CARD_WINDOWS_MB = '0'
     $settings.VICTORY_RIPE_BLOCKS = '0'; $settings.VICTORY_SYNC_FINE = '1'
     $settings.VICTORY_WC_NO_BACK = '1'; $settings.VICTORY_WC_NO_BACK_MIN_KB = '1024'
     $settings.VICTORY_NONCOHERENT_NO_BACK = '1'

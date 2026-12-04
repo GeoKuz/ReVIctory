@@ -761,7 +761,7 @@ fn mesh_kept(pipeline: usize) -> bool {
     let Some(at) = p.name.find("mesh ") else {
         return true;
     };
-    let hash = p.name[at + 5..].as_bytes();
+    let hash = &p.name.as_bytes()[at + 5..];
     if hash.len() < 16 {
         return true;
     }
@@ -986,46 +986,6 @@ mod heap_range_tests {
         }
         ranges.clear();
         assert_eq!(ranges.ranges().count(), 0);
-    }
-
-    /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
-    /// makes them, by slot and from the table they were in. Run with
-    /// `--ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn spans_of_a_pass() {
-        use std::collections::HashMap;
-        use std::sync::Arc;
-        let copies: Vec<Arc<u64>> = (0..4400).map(Arc::new).collect();
-        let (mut table, mut slots) = (HashMap::new(), HeapRanges::default());
-        for slot in 0..72_000u32 {
-            let copy = &copies[slot as usize * 7919 % 4400];
-            table.insert(slot, (copy.clone(), u64::from(slot), u64::from(slot) + 64));
-            slots.set(slot, Some((copy.clone(), u64::from(slot), u64::from(slot) + 64)));
-        }
-        fn join<S: std::hash::BuildHasher + Default>(ranges: &mut dyn Iterator<Item = (&Arc<u64>, u64, u64)>) -> usize {
-            let mut spans: HashMap<usize, (&Arc<u64>, u64, u64), S> = HashMap::default();
-            for (copy, from, to) in ranges {
-                let span = spans.entry(Arc::as_ptr(copy) as usize).or_insert((copy, from, to));
-                span.1 = span.1.min(from);
-                span.2 = span.2.max(to);
-            }
-            spans.len()
-        }
-        let best = |f: &mut dyn FnMut() -> usize| {
-            (0..30)
-                .map(|_| {
-                    let t = std::time::Instant::now();
-                    assert_eq!(f(), 4400);
-                    t.elapsed().as_secs_f64() * 1e3
-                })
-                .fold(f64::MAX, f64::min)
-        };
-        println!(
-            "{:.2} ms from the table, {:.2} ms by slot",
-            best(&mut || join::<std::hash::RandomState>(&mut table.values().map(|(c, a, b)| (c, *a, *b)))),
-            best(&mut || join::<std::hash::BuildHasherDefault<crate::host::AddressHash>>(&mut slots.ranges())),
-        );
     }
 }
 
@@ -1557,7 +1517,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<(u64, u64)> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    let found = crate::shadow::find_with(address, 1, |shadow| {
+    let found = crate::shadow::find_root_with(address, |shadow| {
         let len = shadow
             .left(address)
             .min(if srv { limit } else { 1 << 16 });
@@ -1646,7 +1606,20 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror_for_pass(index, heap.handle(index)?)?;
+        let handle = heap.handle(index)?;
+        // If the buffer's title memory was unmapped by the title's streamer,
+        // unmake the descriptor slot and drop it from `BufferSweep.ranges` so
+        // dead multi-GB loose windows are not kept pinned and refreshed forever.
+        if let Some(peek) = crate::descriptor::view(handle)
+            && let Some((address, len)) = crate::descriptor::host::buffer_range(&peek)
+            && len > 0
+            && crate::texture::mapped_bytes(address as *const u8, len.min(256 << 10) as usize) == 0
+            && (len <= (256 << 10) || crate::texture::mapped_bytes(address as *const u8, len as usize) == 0)
+        {
+            host.buffer_slot_gone(index);
+            return None;
+        }
+        let view = host.mirror_for_pass(index, handle)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
@@ -3019,7 +2992,7 @@ impl State {
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+                let shadow = address.and_then(|a| crate::shadow::find_root(a).map(|s| (a, s)));
                 let Some(index) = Self::take_dynamic(host, 1) else {
                     return false;
                 };
@@ -5055,7 +5028,7 @@ impl State {
             return;
         }
         let words: Vec<u32> =
-            bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+            bytes.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect();
         let _ = write!(text, "\n    ~raw {label} at {address:#x} bytes {len}:");
         for w in &words {
             let _ = write!(text, " {w:08x}");
@@ -6924,6 +6897,8 @@ fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignat
     // SAFETY: D3D12 command signatures are immutable, free-threaded COM objects
     // that live for the duration of the process once created.
     unsafe impl Send for SyncSig {}
+    // SAFETY: D3D12 command signatures are immutable, free-threaded COM objects
+    // that live for the duration of the process once created.
     unsafe impl Sync for SyncSig {}
 
     thread_local! {
