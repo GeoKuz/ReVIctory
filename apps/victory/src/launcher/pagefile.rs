@@ -218,7 +218,7 @@ fn decode_paging_files_value(kind: u32, raw: &[u8]) -> Vec<String> {
     if raw.len() < 2 {
         return Vec::new();
     }
-    let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
     match kind {
         REG_MULTI_SZ => units
             .split(|&c| c == 0)
@@ -352,8 +352,8 @@ fn apply_elevated(hwnd: HWND, drive: &str, init_mb: u64, max_mb: u64) -> ApplyOu
     } else if sei.hProcess.is_null() {
         ApplyOutcome::Applied
     } else {
-        let mut exit_code = 1u32;
         // SAFETY: valid process handle returned by `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS`.
+        let mut exit_code = 1u32;
         unsafe {
             WaitForSingleObject(sei.hProcess, INFINITE);
             GetExitCodeProcess(sei.hProcess, &mut exit_code);

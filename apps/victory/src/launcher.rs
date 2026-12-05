@@ -22,19 +22,26 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use choices::Choices;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
     TerminateJobObject,
 };
+use windows_sys::Win32::System::Threading::CreateMutexW;
 #[cfg(test)]
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetExitCodeProcess, INFINITE,
     PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, BringWindowToTop, FindWindowW, GetWindowThreadProcessId, IsIconic,
+    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+};
 
 const TITLE: &str = "game_scarlett_master.exe";
+pub(super) const LAUNCHER_CLASS: &str = "ReVIctoryLauncher";
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\ReVIctoryLauncherSingleInstance";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CANCELLED_CODE: u32 = 0xC000_013A;
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -778,23 +785,42 @@ fn start(window: HWND, jobs: Vec<Job>, c: Choices) {
     });
 }
 
+/// Whether a finished run asked to start again (`victory_core::restart::AGAIN`).
+fn starts_again(code: u32) -> bool {
+    code == victory_core::restart::AGAIN as u32
+}
+
 fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result<u32> {
     let game = Path::new(&c.exe);
     let dir = game.parent().filter(|p| p.is_dir()).context("The game's executable was not found.")?;
     let home = home()?;
     std::fs::create_dir_all(home.join("logs"))?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
     let here = here();
-    let env = job_env(job, c, dir, &home, &here, stamp)?;
     let log_path = home.join("logs").join("launcher-output.txt");
     if job == Job::Play {
-        let mut cmd = play_command(c, game, &env, &here)?;
-        let out = std::fs::File::create(&log_path)?;
-        cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
-        let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
         window::hide(window);
-        Ok(child.wait()?.code().unwrap_or(-1) as u32)
+        // A run asked to start again is a new run: a new stamp (its own play
+        // log) and the settings the game's menu saved meanwhile (`overlay.txt`)
+        // read again, so restarting keeps neither the old log nor the old ones.
+        let mut next: Option<Choices> = None;
+        loop {
+            let c = next.as_ref().unwrap_or(c);
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+            let env = job_env(job, c, dir, &home, &here, stamp)?;
+            let mut cmd = play_command(c, game, &env, &here)?;
+            let out = std::fs::File::create(&log_path)?;
+            cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
+            let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
+            let code = child.wait()?.code().unwrap_or(-1) as u32;
+            // The in-game menu's "Restart game" leaves this code: start again.
+            if !starts_again(code) {
+                return Ok(code);
+            }
+            next = Some(kept());
+        }
     } else {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+        let env = job_env(job, c, dir, &home, &here, stamp)?;
         let exe = std::env::current_exe()?;
         run_with_progress(job, step, steps, &exe, &env, &here, &log_path, step > 1, window)
     }
@@ -870,14 +896,91 @@ fn kept() -> Choices {
     c
 }
 
-/// Shows the launcher until it is closed.
+/// Holds the per-session named mutex for the active launcher instance.
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: mutex handle owned exclusively by this guard.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Attempts to claim the named single-instance mutex.
+/// Returns `Some(guard)` if this process is the primary launcher instance,
+/// or `None` if another launcher instance already holds the mutex.
+fn acquire_single_instance(mutex_name: &str) -> Option<SingleInstanceGuard> {
+    let name = wide(mutex_name);
+    // SAFETY: valid NUL-terminated UTF-16 mutex name; null security attributes.
+    let handle = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        // Fail open so a strange OS mutex error never prevents launching.
+        return Some(SingleInstanceGuard(std::ptr::null_mut()));
+    }
+    // SAFETY: `GetLastError` immediately inspects the `CreateMutexW` result on this thread.
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // SAFETY: duplicate handle returned by `CreateMutexW`; close before exiting.
+        unsafe { CloseHandle(handle) };
+        return None;
+    }
+    Some(SingleInstanceGuard(handle))
+}
+
+/// Finds the existing launcher window (retrying briefly if it is still starting)
+/// and restores / brings it to the foreground.
+fn focus_existing_launcher() {
+    let class = wide(LAUNCHER_CLASS);
+    let mut hwnd: HWND = std::ptr::null_mut();
+    for _ in 0..20 {
+        // SAFETY: valid NUL-terminated class name; null window title matches any title.
+        hwnd = unsafe { FindWindowW(class.as_ptr(), null()) };
+        if !hwnd.is_null() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: `hwnd` is a top-level launcher window discovered by `FindWindowW`.
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 {
+            AllowSetForegroundWindow(pid);
+        }
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+/// Shows the launcher until it is closed. If another launcher instance is
+/// already open, brings that window to the front and exits.
 pub(crate) fn run() -> Result<()> {
+    let Some(_instance) = acquire_single_instance(SINGLE_INSTANCE_MUTEX) else {
+        focus_existing_launcher();
+        return Ok(());
+    };
     window::run()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_restart_code_starts_the_game_again() {
+        assert!(starts_again(victory_core::restart::AGAIN as u32));
+        assert!(!starts_again(0));
+        assert!(!starts_again(u32::MAX));
+    }
 
     #[test]
     fn quotes_windows_arguments_and_builds_env_block() {
@@ -956,5 +1059,15 @@ mod tests {
             std::fs::metadata(dir.path().join(FIDELITYFX[0].name)).unwrap().len(),
             FIDELITYFX[0].raw_len as u64
         );
+    }
+
+    #[test]
+    fn single_instance_mutex_blocks_second_holder_and_releases_on_drop() {
+        let name = format!("Local\\ReVIctoryLauncherTest_{}", std::process::id());
+        let first = acquire_single_instance(&name);
+        assert!(first.is_some(), "first acquisition should succeed");
+        assert!(acquire_single_instance(&name).is_none(), "second acquisition while held must fail");
+        drop(first);
+        assert!(acquire_single_instance(&name).is_some(), "acquisition should succeed after drop");
     }
 }

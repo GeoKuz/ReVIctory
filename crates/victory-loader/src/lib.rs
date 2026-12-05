@@ -22,16 +22,22 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+pub mod camera_hook;
+#[cfg(windows)]
 pub mod console_insn;
 pub mod constant_ring;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
 pub mod detail;
+pub mod dualsense;
 pub mod frame_rate;
 pub mod glass_ssr;
+pub mod graphics_menu;
+pub mod haptics;
 #[cfg(windows)]
 mod minidump;
+pub mod pad_effects;
 pub mod prepare;
 pub mod postfx;
 pub(crate) mod publish;
@@ -43,6 +49,7 @@ pub mod queue_hook;
 pub mod settings_hook;
 pub mod stream_pump;
 pub mod submit_merge;
+pub mod telemetry;
 pub mod title_quality;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
@@ -54,12 +61,18 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 pub mod tls;
+#[cfg(windows)]
+mod ps5_rumble;
+#[cfg(windows)]
+mod vehicle_notch;
 /// The title's TLS index and its rewritten TLS-array loads, for code of
 /// ours that reads the title's thread-local data or compares its code.
 #[cfg(windows)]
 pub use tls::{image_tls_index, is_redirected_load, is_tls_load, redirect_code, same_code};
 #[cfg(windows)]
 pub mod write_sites;
+#[cfg(windows)]
+pub mod watchdog;
 #[cfg(windows)]
 mod windows;
 
@@ -83,7 +96,8 @@ pub use threads::{disable_thread_calls, set_before_thread_shutdown};
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
+    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
+    load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

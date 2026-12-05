@@ -133,30 +133,6 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
-/// Unmakes title buffer slots in every live shader-visible view heap whose
-/// `kept` resource pointer lies in `targets`, allowing the next sweep to drop
-/// idle loose window buffers once in-flight submissions retire.
-#[cfg(windows)]
-pub(crate) fn unpin_idle_buffers(targets: &std::collections::HashSet<usize>) -> usize {
-    if targets.is_empty() {
-        return 0;
-    }
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut unmade = 0usize;
-    for &(_, _, at) in heaps.iter() {
-        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
-        // `SHADER_HEAPS` exclusively.
-        let heap = unsafe { &*(at as *const Heap) };
-        if heap.samplers() {
-            continue;
-        }
-        if let Some(Some(host)) = heap.host.get() {
-            unmade += host.unpin_buffers(targets);
-        }
-    }
-    unmade
-}
-
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -1824,6 +1800,79 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// record), the shapes of
 /// placed views kept, and the views named whole in their records since the
 /// start: constant buffer views, views of placed memory.
+#[cfg(windows)]
+pub(crate) fn views_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Ok(views) = VIEWS.try_read() else {
+        return;
+    };
+    let each = size_of::<ViewEntry>() as u64;
+    let shape = size_of::<Shape>() as u64;
+    let (mut live_const, mut live_placed, mut live_other) = (0usize, 0usize, 0usize);
+    for entry in &views.list {
+        if !entry.live {
+            continue;
+        }
+        match &entry.view {
+            View::Constant(..) => live_const += 1,
+            View::Placed(..) => live_placed += 1,
+            _ => live_other += 1,
+        }
+    }
+    let est_bytes = views.list.capacity() as u64 * each
+        + views.index.len() as u64 * each * 3 / 2
+        + views.shapes.capacity() as u64 * shape
+        + views.shape_index.len() as u64 * shape * 3 / 2;
+    tracing::info!(
+        "descriptor_views: list={} free={} index={} by_res={} shapes={} est={:.1}MB live_const={} live_placed={} live_other={} inline_const={} inline_placed={}",
+        views.list.len(),
+        views.free.len(),
+        views.index.len(),
+        views.by_resource.len(),
+        views.shapes.len(),
+        est_bytes as f64 / (1024.0 * 1024.0),
+        live_const,
+        live_placed,
+        live_other,
+        NAMED_WHOLE[0].load(Relaxed),
+        NAMED_WHOLE[1].load(Relaxed),
+    );
+}
+
+/// Opt-in telemetry breakdown (`VICTORY_MEM_BREAKDOWN=1`) of strong COM refs
+/// currently retained in the shader-visible view heap's `kept` slots.
+#[cfg(windows)]
+pub(crate) fn kept_line() {
+    if let Some((title_slots, title_unique, dyn_slots, dyn_unique, dyn_cleared)) =
+        with_view_heap(|h| h.kept_breakdown())
+    {
+        tracing::info!(
+            "descriptor_kept: title_slots={title_slots} (unique={title_unique}) dyn_slots={dyn_slots} (unique={dyn_unique}) dyn_cleared_total={dyn_cleared}"
+        );
+    }
+}
+
+/// Sweeps currently-free dynamic descriptor slots across all shader-visible
+/// view heaps, nulling their descriptors and retiring strong `HostHeap::kept`
+/// COM references off the critical relay/render threads.
+#[cfg(windows)]
+pub(crate) fn unpin_free_dynamic_slots() -> usize {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            total += host.unpin_free_dynamic_slots();
+        }
+    }
+    total
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2764,7 +2813,6 @@ mod tests {
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
-        // SAFETY: reserves and commits a single write-watch page with valid Win32 flags.
         let memory = unsafe {
             VirtualAlloc(
                 std::ptr::null(),

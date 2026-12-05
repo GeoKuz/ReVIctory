@@ -16,6 +16,7 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    "svg",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -97,6 +98,10 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     (
         "apps/victory/assets/logo.png",
         "Launcher UI emblem graphic, not from the game (owner's decision, 2026-12-04)",
+    ),
+    (
+        "apps/victory/assets/icon.ico",
+        "Launcher and game window application icon, not from the game (owner's decision, 2026-12-04)",
     ),
 ];
 
